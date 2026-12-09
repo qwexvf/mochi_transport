@@ -1,6 +1,8 @@
 // WebSocket transport tests
+import gleam/bit_array
 import gleam/dict
 import gleam/option.{None, Some}
+import gleam/string
 import gleeunit/should
 import mochi/executor
 import mochi/schema
@@ -97,8 +99,9 @@ pub fn connection_init_duplicate_rejected_test() {
   let result = websocket.handle_message(state, ConnectionInit(None))
 
   case result {
-    HandleClose(reason) -> {
-      should.equal(reason, "Too many initialization requests")
+    HandleClose(code, reason) -> {
+      should.equal(code, 4429)
+      should.equal(reason, "Too many initialisation requests")
     }
     _ -> should.fail()
   }
@@ -123,7 +126,8 @@ pub fn subscribe_requires_auth_test() {
   let result = websocket.handle_message(state, Subscribe("sub-1", payload))
 
   case result {
-    HandleClose(reason) -> {
+    HandleClose(code, reason) -> {
+      should.equal(code, 4401)
       should.equal(reason, "Unauthorized")
     }
     _ -> should.fail()
@@ -173,7 +177,8 @@ pub fn subscribe_duplicate_rejected_test() {
   let result2 = websocket.handle_message(state2, Subscribe("sub-1", payload))
 
   case result2 {
-    HandleClose(reason) -> {
+    HandleClose(code, reason) -> {
+      should.equal(code, 4409)
       should.equal(reason, "Subscriber for sub-1 already exists")
     }
     _ -> should.fail()
@@ -449,8 +454,61 @@ pub fn decode_missing_field_test() {
 // Helper Functions
 // ============================================================================
 
-import gleam/string
-
 fn string_contains(haystack: String, needle: String) -> Bool {
   string.contains(haystack, needle)
+}
+
+pub fn failed_subscribe_sends_error_and_keeps_connection_test() {
+  let state = create_acknowledged_state()
+  let payload =
+    SubscriptionPayload(
+      query: "subscription { nope }",
+      variables: None,
+      operation_name: None,
+      extensions: None,
+    )
+  case websocket.handle_message(state, Subscribe("bad", payload)) {
+    HandleOk(_, Some(websocket.SubscriptionError(id, errors))) -> {
+      should.equal(id, "bad")
+      should.be_false(errors == [])
+    }
+    _ -> should.fail()
+  }
+}
+
+pub fn subscription_limit_is_enforced_test() {
+  let state = create_acknowledged_state() |> websocket.with_max_subscriptions(1)
+  let payload =
+    SubscriptionPayload(
+      query: "subscription { onMessage { id } }",
+      variables: None,
+      operation_name: None,
+      extensions: None,
+    )
+  let assert HandleOk(state, _) =
+    websocket.handle_message(state, Subscribe("a", payload))
+  case websocket.handle_message(state, Subscribe("b", payload)) {
+    HandleOk(state, Some(websocket.SubscriptionError("b", _))) ->
+      should.be_false(websocket.has_subscription(state, "b"))
+    _ -> should.fail()
+  }
+}
+
+pub fn close_reason_fits_websocket_limit_test() {
+  let state = create_acknowledged_state()
+  let payload =
+    SubscriptionPayload(
+      query: "subscription { onMessage { id } }",
+      variables: None,
+      operation_name: None,
+      extensions: None,
+    )
+  let long_id = string.repeat("x", 300)
+  let assert HandleOk(state, _) =
+    websocket.handle_message(state, Subscribe(long_id, payload))
+  case websocket.handle_message(state, Subscribe(long_id, payload)) {
+    HandleClose(4409, reason) ->
+      should.be_true(bit_array.byte_size(bit_array.from_string(reason)) <= 123)
+    _ -> should.fail()
+  }
 }

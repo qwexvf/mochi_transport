@@ -143,3 +143,18 @@ pub fn invalid_subscription_is_rejected_test() {
     )
   Nil
 }
+
+pub fn operation_name_selects_the_subscription_test() {
+  let query_text =
+    "subscription A { onMsg { id } } subscription B { onMsg { body } }"
+  let assert SubscriptionResult(pubsub: pubsub, ..) =
+    subscription_executor.subscribe_with_operation_name(
+      context(),
+      query_text,
+      Some("B"),
+      store,
+    )
+  subscription.publish(pubsub, "msgs", event())
+  let assert Ok(result) = take()
+  dict.keys(payload(result)) |> should.equal(["body"])
+}

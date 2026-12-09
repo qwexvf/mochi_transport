@@ -12,6 +12,7 @@
 //   let state = websocket.new_connection(schema, pubsub)
 //   let #(new_state, response) = websocket.handle_message(state, message)
 
+import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
@@ -19,6 +20,7 @@ import gleam/json as gj
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import mochi/error.{type GraphQLError}
 import mochi/executor.{type ExecutionResult}
 import mochi/json
@@ -106,8 +108,13 @@ pub type ConnectionState {
     connection_params: Option(Dict(String, Dynamic)),
     /// Optional event handler: called with (subscription_id, result) on each event
     on_event: Option(fn(String, ExecutionResult) -> Nil),
+    /// Most subscriptions one connection may hold at once
+    max_subscriptions: Int,
   )
 }
+
+/// Default for `max_subscriptions`.
+pub const default_max_subscriptions = 100
 
 /// Result of handling a message
 pub type HandleResult {
@@ -117,8 +124,10 @@ pub type HandleResult {
   /// Multiple responses needed (e.g., acknowledging then sending data)
   HandleMultiple(state: ConnectionState, responses: List(ServerMessage))
 
-  /// Connection should be closed with error
-  HandleClose(reason: String)
+  /// Connection should be closed. `code` is the graphql-ws close code
+  /// (4400 bad request, 4401 unauthorized, 4409 duplicate id, 4429 repeated
+  /// init) and `reason` is at most 123 bytes, the WebSocket limit.
+  HandleClose(code: Int, reason: String)
 }
 
 // ============================================================================
@@ -139,6 +148,7 @@ pub fn new_connection(
     acknowledged: False,
     connection_params: None,
     on_event: None,
+    max_subscriptions: default_max_subscriptions,
   )
 }
 
@@ -157,6 +167,7 @@ pub fn new_connection_with_params(
     acknowledged: False,
     connection_params: Some(params),
     on_event: None,
+    max_subscriptions: default_max_subscriptions,
   )
 }
 
@@ -168,6 +179,14 @@ pub fn with_on_event(
   on_event: fn(String, ExecutionResult) -> Nil,
 ) -> ConnectionState {
   ConnectionState(..state, on_event: Some(on_event))
+}
+
+/// Limit how many subscriptions this connection may hold at once.
+pub fn with_max_subscriptions(
+  state: ConnectionState,
+  max: Int,
+) -> ConnectionState {
+  ConnectionState(..state, max_subscriptions: max)
 }
 
 // ============================================================================
@@ -196,7 +215,7 @@ fn handle_connection_init(
   case state.acknowledged {
     True ->
       // Already acknowledged - protocol violation
-      HandleClose("Too many initialization requests")
+      close(4429, "Too many initialisation requests")
     False -> {
       let new_state =
         ConnectionState(..state, acknowledged: True, connection_params: payload)
@@ -213,6 +232,7 @@ fn handle_subscribe(
 ) -> HandleResult {
   use <- require_acknowledged(state)
   use <- check_duplicate_subscription(state, id)
+  use <- check_subscription_limit(state, id)
 
   // Build the subscription context from connection state
   let var_values = case payload.variables {
@@ -238,7 +258,14 @@ fn handle_subscribe(
   }
 
   // Subscribe via the subscription executor
-  case subscription_executor.subscribe(sub_ctx, payload.query, callback) {
+  case
+    subscription_executor.subscribe_with_operation_name(
+      sub_ctx,
+      payload.query,
+      payload.operation_name,
+      callback,
+    )
+  {
     subscription_executor.SubscriptionResult(
       subscription_id,
       _topic,
@@ -256,8 +283,13 @@ fn handle_subscribe(
         )
       HandleOk(state: new_state, response: None)
     }
+    // graphql-ws reports a failed operation with an Error message for its
+    // id; the connection and its other subscriptions stay open.
     subscription_executor.SubscriptionError(message) ->
-      HandleClose("Subscription setup failed: " <> message)
+      HandleOk(
+        state: state,
+        response: Some(SubscriptionError(id, [error.new(message)])),
+      )
   }
 }
 
@@ -300,7 +332,7 @@ fn require_acknowledged(
 ) -> HandleResult {
   case state.acknowledged {
     True -> next()
-    False -> HandleClose("Unauthorized")
+    False -> close(4401, "Unauthorized")
   }
 }
 
@@ -311,8 +343,38 @@ fn check_duplicate_subscription(
   next: fn() -> HandleResult,
 ) -> HandleResult {
   case dict.has_key(state.active_subscriptions, id) {
-    True -> HandleClose("Subscriber for " <> id <> " already exists")
+    True -> close(4409, "Subscriber for " <> id <> " already exists")
     False -> next()
+  }
+}
+
+fn check_subscription_limit(
+  state: ConnectionState,
+  id: String,
+  next: fn() -> HandleResult,
+) -> HandleResult {
+  case dict.size(state.active_subscriptions) >= state.max_subscriptions {
+    True ->
+      HandleOk(
+        state: state,
+        response: Some(
+          SubscriptionError(id, [error.new("Too many active subscriptions")]),
+        ),
+      )
+    False -> next()
+  }
+}
+
+// The id in a reason comes from the client, so cap the reason at the
+// 123-byte limit of a WebSocket close frame.
+fn close(code: Int, reason: String) -> HandleResult {
+  HandleClose(code: code, reason: truncate_bytes(reason, 123))
+}
+
+fn truncate_bytes(text: String, max: Int) -> String {
+  case bit_array.byte_size(bit_array.from_string(text)) <= max {
+    True -> text
+    False -> truncate_bytes(string.drop_end(text, 1), max)
   }
 }
 
@@ -404,10 +466,10 @@ pub fn client_message_type(message: ClientMessage) -> String {
 pub fn encode_server_message(message: ServerMessage) -> String {
   case json.encode(server_message_to_dynamic(message)) {
     Ok(s) -> s
-    Error(err) ->
-      "{\"type\":\"error\",\"payload\":[{\"message\":\"Internal: "
-      <> json.describe_error(err)
-      <> "\"}]}"
+    // The error text can hold event keys, which are not JSON-escaped here
+    // and would leak encoder internals, so the fallback is a fixed string.
+    Error(_) ->
+      "{\"type\":\"error\",\"payload\":[{\"message\":\"Internal error encoding response\"}]}"
   }
 }
 

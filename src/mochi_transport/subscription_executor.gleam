@@ -62,8 +62,20 @@ pub fn subscribe(
   query: String,
   callback: SubscriptionCallback,
 ) -> SubscriptionResult {
+  subscribe_with_operation_name(context, query, None, callback)
+}
+
+/// Like `subscribe`, but picks the subscription operation by name when the
+/// document holds several (the request's `operationName`).
+pub fn subscribe_with_operation_name(
+  context: SubscriptionContext,
+  query: String,
+  operation_name: Option(String),
+  callback: SubscriptionCallback,
+) -> SubscriptionResult {
   case executor.prepare(context.schema, query) {
-    Ok(document) -> subscribe_checked(context, document, callback)
+    Ok(document) ->
+      subscribe_checked(context, document, operation_name, callback)
     Error(result) -> SubscriptionError(errors_message(result.errors))
   }
 }
@@ -75,7 +87,7 @@ pub fn subscribe_document(
   callback: SubscriptionCallback,
 ) -> SubscriptionResult {
   case executor.check_document(context.schema, document) {
-    Ok(document) -> subscribe_checked(context, document, callback)
+    Ok(document) -> subscribe_checked(context, document, None, callback)
     Error(errors) -> SubscriptionError(errors_message(errors))
   }
 }
@@ -84,9 +96,10 @@ pub fn subscribe_document(
 fn subscribe_checked(
   context: SubscriptionContext,
   document: ast.Document,
+  operation_name: Option(String),
   callback: SubscriptionCallback,
 ) -> SubscriptionResult {
-  case find_subscription_operation(document) {
+  case find_subscription_operation(document, operation_name) {
     Some(operation) ->
       execute_subscription(context, document, operation, callback)
     None ->
@@ -115,18 +128,23 @@ pub fn publish_event(
 
 fn find_subscription_operation(
   document: ast.Document,
+  operation_name: Option(String),
 ) -> Option(ast.Operation) {
   document.definitions
   |> list.find_map(fn(def) {
     case def {
       ast.OperationDefinition(
-        ast.Operation(operation_type: ast.Subscription, ..) as op,
-      ) -> Ok(op)
+        ast.Operation(operation_type: ast.Subscription, name: name, ..) as op,
+      ) ->
+        case operation_name {
+          None -> Ok(op)
+          Some(_) if name == operation_name -> Ok(op)
+          Some(_) -> Error(Nil)
+        }
       _ -> Error(Nil)
     }
   })
-  |> result.map(Some)
-  |> result.unwrap(None)
+  |> option.from_result
 }
 
 fn execute_subscription(

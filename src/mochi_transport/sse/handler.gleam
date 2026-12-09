@@ -75,7 +75,14 @@ pub fn subscribe(
       variable_values: var_values,
     )
 
-  case subscription_executor.subscribe(sub_ctx, request.query, on_event) {
+  case
+    subscription_executor.subscribe_with_operation_name(
+      sub_ctx,
+      request.query,
+      request.operation_name,
+      on_event,
+    )
+  {
     subscription_executor.SubscriptionError(msg) ->
       Error(SubscriptionSetupError(msg))
     subscription_executor.SubscriptionResult(sub_id, _topic, new_pubsub) ->

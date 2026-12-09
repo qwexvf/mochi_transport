@@ -71,10 +71,10 @@ fn encode_result(result: ExecutionResult) -> String {
 fn safe_encode(value: Dynamic) -> String {
   case json.encode(value) {
     Ok(s) -> s
-    Error(err) ->
-      "{\"data\":null,\"errors\":[{\"message\":\"Internal: "
-      <> json.describe_error(err)
-      <> "\"}]}"
+    // The error text can hold event keys, which are not JSON-escaped here
+    // and would leak encoder internals, so the fallback is a fixed string.
+    Error(_) ->
+      "{\"data\":null,\"errors\":[{\"message\":\"Internal error encoding response\"}]}"
   }
 }
 
