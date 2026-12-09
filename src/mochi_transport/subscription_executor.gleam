@@ -10,14 +10,13 @@
 
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
-import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import mochi/args as args_mod
 import mochi/executor.{type ExecutionResult}
 import mochi/internal/ast
-import mochi/parser
 import mochi/schema
 import mochi/types
 import mochi_transport/subscription.{
@@ -63,9 +62,9 @@ pub fn subscribe(
   query: String,
   callback: SubscriptionCallback,
 ) -> SubscriptionResult {
-  case parser.parse(query) {
-    Ok(document) -> subscribe_document(context, document, callback)
-    Error(_) -> SubscriptionError("Failed to parse subscription query")
+  case executor.prepare(context.schema, query) {
+    Ok(document) -> subscribe_checked(context, document, callback)
+    Error(result) -> SubscriptionError(errors_message(result.errors))
   }
 }
 
@@ -75,7 +74,18 @@ pub fn subscribe_document(
   document: ast.Document,
   callback: SubscriptionCallback,
 ) -> SubscriptionResult {
-  // Find the subscription operation
+  case executor.check_document(context.schema, document) {
+    Ok(document) -> subscribe_checked(context, document, callback)
+    Error(errors) -> SubscriptionError(errors_message(errors))
+  }
+}
+
+// The document has passed the schema's limits and validation.
+fn subscribe_checked(
+  context: SubscriptionContext,
+  document: ast.Document,
+  callback: SubscriptionCallback,
+) -> SubscriptionResult {
   case find_subscription_operation(document) {
     Some(operation) ->
       execute_subscription(context, document, operation, callback)
@@ -139,15 +149,15 @@ fn execute_subscription(
   use topic <- require_topic(field_def, field.name, args, context)
 
   let event_callback = fn(event_data: Dynamic) {
-    let result =
-      execute_subscription_event(
-        context,
-        document,
-        field,
-        field_def,
-        event_data,
-      )
-    callback(result)
+    execute_event(
+      context,
+      document,
+      operation,
+      subscription_type,
+      field_def,
+      event_data,
+    )
+    |> callback
   }
 
   let result =
@@ -275,200 +285,61 @@ fn coerce_value(value: ast.Value, variables: Dict(String, Dynamic)) -> Dynamic {
   }
 }
 
-fn execute_subscription_event(
+// Each event runs through the core executor with the subscription field
+// resolving to the event, so nested resolvers, guards, fragments and the
+// client's selection apply exactly as they do for queries.
+fn execute_event(
   context: SubscriptionContext,
-  _document: ast.Document,
-  field: ast.Field,
+  document: ast.Document,
+  operation: ast.Operation,
+  subscription_type: schema.ObjectType,
   field_def: schema.FieldDefinition,
   event_data: Dynamic,
 ) -> ExecutionResult {
-  // Execute the selection set against the event data
-  let response_name = option.unwrap(field.alias, field.name)
+  let root_field =
+    schema.FieldDefinition(
+      ..field_def,
+      resolver: Some(fn(_) { Ok(event_data) }),
+      rich_resolver: None,
+    )
+  let event_type =
+    schema.ObjectType(
+      ..subscription_type,
+      fields: dict.insert(subscription_type.fields, field_def.name, root_field),
+    )
+  let event_schema =
+    schema.Schema(
+      ..context.schema,
+      subscription: Some(event_type),
+      document_cache: None,
+    )
+  executor.execute_with_operation_name(
+    event_schema,
+    document,
+    None,
+    context.execution_context,
+    context.variable_values,
+    operation_name(operation),
+  )
+}
 
-  case field.selection_set {
-    None -> {
-      executor.ExecutionResult(
-        data: Some(make_field(response_name, event_data)),
-        errors: [],
-        deferred: [],
-      )
-    }
-    Some(sub_ss) -> {
-      case get_field_type_name(field_def.field_type) {
-        None ->
-          executor.ExecutionResult(
-            data: Some(make_field(response_name, event_data)),
-            errors: [],
-            deferred: [],
-          )
-        Some(type_name) -> {
-          case dict.get(context.schema.types, type_name) {
-            Ok(schema.ObjectTypeDef(obj_type)) -> {
-              execute_selection_on_event(
-                context,
-                sub_ss,
-                obj_type,
-                event_data,
-                response_name,
-              )
-            }
-            _ ->
-              executor.ExecutionResult(
-                data: Some(make_field(response_name, event_data)),
-                errors: [],
-                deferred: [],
-              )
-          }
-        }
-      }
-    }
+fn operation_name(operation: ast.Operation) -> Option(String) {
+  case operation {
+    ast.Operation(name: name, ..) -> name
+    ast.ShorthandQuery(..) -> None
   }
 }
 
-fn get_field_type_name(field_type: schema.FieldType) -> Option(String) {
-  case field_type {
-    schema.Named(name) -> Some(name)
-    schema.NonNull(inner) -> get_field_type_name(inner)
-    schema.List(inner) -> get_field_type_name(inner)
-  }
-}
-
-fn execute_selection_on_event(
-  context: SubscriptionContext,
-  selection_set: ast.SelectionSet,
-  object_type: schema.ObjectType,
-  event_data: Dynamic,
-  response_name: String,
-) -> ExecutionResult {
-  // Execute each field in the selection set
-  let field_results =
-    list.filter_map(selection_set.selections, fn(selection) {
-      case selection {
-        ast.FieldSelection(field) ->
-          Ok(execute_event_field(context, field, object_type, event_data))
-        _ -> Error(Nil)
-      }
-    })
-
-  // Merge results
-  let errors = list.flat_map(field_results, fn(r) { r.errors })
-  let data_parts =
-    list.filter_map(field_results, fn(r) { option.to_result(r.data, Nil) })
-
-  case data_parts {
-    [] ->
-      executor.ExecutionResult(
-        data: Some(make_field(response_name, types.to_dynamic(dict.new()))),
-        errors: errors,
-        deferred: [],
-      )
-    _ -> {
-      let merged = merge_field_results(data_parts)
-      executor.ExecutionResult(
-        data: Some(make_field(response_name, merged)),
-        errors: errors,
-        deferred: [],
-      )
-    }
-  }
-}
-
-fn execute_event_field(
-  context: SubscriptionContext,
-  field: ast.Field,
-  object_type: schema.ObjectType,
-  event_data: Dynamic,
-) -> ExecutionResult {
-  let response_name = option.unwrap(field.alias, field.name)
-
-  case field.name {
-    "__typename" ->
-      executor.ExecutionResult(
-        data: Some(make_field(response_name, types.to_dynamic(object_type.name))),
-        errors: [],
-        deferred: [],
-      )
-    _ -> {
-      case dict.get(object_type.fields, field.name) {
-        Error(_) ->
-          executor.ExecutionResult(
-            data: None,
-            errors: [
-              executor.ValidationError(
-                "Field '" <> field.name <> "' not found",
-                [],
-                location: None,
-              ),
-            ],
-            deferred: [],
-          )
-        Ok(field_def) -> {
-          case field_def.resolver {
-            Some(resolver) -> {
-              let coerced =
-                coerce_arguments(field.arguments, context.variable_values)
-              let resolver_info =
-                schema.ResolverInfo(
-                  parent: Some(event_data),
-                  arguments: coerced,
-                  args: args_mod.from_dict(coerced),
-                  context: context.execution_context,
-                  info: types.to_dynamic(dict.new()),
-                )
-              case resolver(resolver_info) {
-                Ok(value) ->
-                  executor.ExecutionResult(
-                    data: Some(make_field(response_name, value)),
-                    errors: [],
-                    deferred: [],
-                  )
-                Error(msg) ->
-                  executor.ExecutionResult(
-                    data: None,
-                    errors: [
-                      executor.ResolverError(
-                        msg,
-                        [response_name],
-                        location: None,
-                      ),
-                    ],
-                    deferred: [],
-                  )
-              }
-            }
-            None -> {
-              let value = extract_field_from_dynamic(event_data, field.name)
-              executor.ExecutionResult(
-                data: Some(make_field(response_name, value)),
-                errors: [],
-                deferred: [],
-              )
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-fn make_field(name: String, value: Dynamic) -> Dynamic {
-  types.to_dynamic(dict.from_list([#(name, value)]))
-}
-
-fn merge_field_results(results: List(Dynamic)) -> Dynamic {
-  // Merge multiple single-entry field dicts into one combined dict
-  list.fold(results, dict.new(), fn(acc, item) {
-    case decode.run(item, decode.dict(decode.string, decode.dynamic)) {
-      Ok(d) -> dict.merge(acc, d)
-      Error(_) -> acc
+fn errors_message(errors: List(executor.ExecutionError)) -> String {
+  errors
+  |> list.map(fn(error) {
+    case error {
+      executor.ValidationError(message: m, ..)
+      | executor.ResolverError(message: m, ..)
+      | executor.TypeError(message: m, ..)
+      | executor.NullValueError(message: m, ..) -> m
+      executor.RichResolverError(graphql_error: e, ..) -> e.message
     }
   })
-  |> types.to_dynamic
-}
-
-fn extract_field_from_dynamic(data: Dynamic, field: String) -> Dynamic {
-  case decode.run(data, decode.at([field], decode.dynamic)) {
-    Ok(value) -> value
-    Error(_) -> types.to_dynamic(Nil)
-  }
+  |> string.join("; ")
 }
