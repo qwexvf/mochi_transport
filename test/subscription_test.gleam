@@ -568,3 +568,49 @@ pub fn subscription_unsubscribe_test() {
       panic as { "Subscription should succeed: " <> msg }
   }
 }
+
+pub fn subscription_guard_failure_refuses_subscription_test() {
+  let dummy_query =
+    query.query(name: "dummy", returns: schema.string_type(), resolve: fn(_) {
+      Ok("dummy")
+    })
+  let user_type =
+    types.object("User")
+    |> types.id("id", fn(u: User) { u.id })
+    |> types.build(fn(_) { Ok(User("1", "Test", "test@example.com")) })
+  let on_secret =
+    query.subscription(
+      name: "onSecret",
+      returns: schema.named_type("User"),
+      topic: "secret",
+    )
+    |> query.with_encoder(user_to_dynamic)
+    |> query.with_guard(fn(_) { Error("Unauthorized") })
+  let test_schema =
+    query.new()
+    |> query.add_query(dummy_query)
+    |> query.add_subscription(on_secret)
+    |> query.add_type(user_type)
+    |> query.build
+  let sub_ctx =
+    subscription_executor.SubscriptionContext(
+      schema: test_schema,
+      pubsub: subscription.new_pubsub(),
+      execution_context: schema.execution_context(types.to_dynamic(dict.new())),
+      variable_values: dict.new(),
+    )
+
+  case
+    subscription_executor.subscribe(
+      sub_ctx,
+      "subscription { onSecret { id } }",
+      fn(_) { Nil },
+    )
+  {
+    subscription_executor.SubscriptionError("Unauthorized") -> Nil
+    subscription_executor.SubscriptionError(msg) ->
+      panic as { "Wrong error: " <> msg }
+    subscription_executor.SubscriptionResult(topic: topic, ..) ->
+      panic as { "Guarded subscription was registered on topic " <> topic }
+  }
+}

@@ -133,15 +133,10 @@ fn execute_subscription(
   use field_def <- require_subscription_field(subscription_type, field.name)
 
   let args = coerce_arguments(field.arguments, context.variable_values)
-  // Use topic_fn if available (set by subscription_to_field_def), else fall back to field name
-  let topic = case field_def.topic_fn {
-    Some(topic_fn) ->
-      case topic_fn(args_mod.from_dict(args), context.execution_context) {
-        Ok(t) -> t
-        Error(_) -> field.name
-      }
-    None -> field.name
-  }
+  // topic_fn carries the field's guards, so its error must refuse the
+  // subscription. Falling back to the field name would subscribe a client
+  // that failed authorization.
+  use topic <- require_topic(field_def, field.name, args, context)
 
   let event_callback = fn(event_data: Dynamic) {
     let result =
@@ -169,6 +164,23 @@ fn execute_subscription(
     topic: topic,
     pubsub: result.pubsub,
   )
+}
+
+fn require_topic(
+  field_def: schema.FieldDefinition,
+  field_name: String,
+  args: Dict(String, Dynamic),
+  context: SubscriptionContext,
+  next: fn(Topic) -> SubscriptionResult,
+) -> SubscriptionResult {
+  case field_def.topic_fn {
+    None -> next(field_name)
+    Some(topic_fn) ->
+      case topic_fn(args_mod.from_dict(args), context.execution_context) {
+        Ok(topic) -> next(topic)
+        Error(message) -> SubscriptionError(message)
+      }
+  }
 }
 
 /// Require the schema defines a subscription type
